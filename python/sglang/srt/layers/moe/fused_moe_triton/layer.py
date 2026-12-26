@@ -451,6 +451,24 @@ class FusedMoE(torch.nn.Module):
         else:
             if self.quant_method is None and quant_config is not None:
                 self.quant_method = quant_config.get_quant_method(self, prefix)
+            if envs.SGLANG_OPT_A100_W8A8_MOE.get() and quant_config is not None:
+                from sglang.srt.layers.quantization.a100_w8a8_moe import (
+                    A100W8A8MoEMethod,
+                )
+                from sglang.srt.layers.quantization.w8a8_int8 import (
+                    W8A8Int8Config,
+                    W8A8Int8MoEMethod,
+                )
+
+                if (
+                    isinstance(quant_config, W8A8Int8Config)
+                    and quant_config.is_dynamic
+                    and type(self.quant_method) is W8A8Int8MoEMethod
+                ):
+                    self.quant_method = (
+                        A100W8A8MoEMethod.from_layer(self, quant_config)
+                        or self.quant_method
+                    )
             if self.quant_method is None:
                 self.quant_method = UnquantizedFusedMoEMethod(
                     self.use_triton_kernels,
