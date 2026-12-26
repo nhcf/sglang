@@ -1311,6 +1311,21 @@ class SchedulerPPMixin:
                 )
                 return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
+                if (
+                    get_parallel().pp_async_batch_depth == 0
+                    and self.pp_group.is_first_rank
+                    and self.launch_event is not None
+                ):
+                    # Only the first stage receives outputs the last stage is still
+                    # computing; later stages receive a relay of data that is already
+                    # there, so this wait would only delay them.
+                    # Let the output recv start only after this stage's own forward.
+                    # The peer sends its metadata as soon as it launches, so a recv
+                    # posted here would otherwise spin on SMs until the peer's
+                    # forward ends, and a cooperative kernel that needs every SM
+                    # (e.g. flashinfer MLA, grid == #SMs with grid.sync) stalls
+                    # behind it for the whole peer forward.
+                    self.device_module.current_stream().wait_event(self.launch_event)
                 next_pp_outputs = PPProxyTensors(self._pp_recv_dict_from_prev_stage())
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)
