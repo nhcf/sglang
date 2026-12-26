@@ -68,6 +68,9 @@ MB = 1024 * 1024
 _ALIGN_BYTES = 1024
 _SEMAPHORE_BYTES = 128
 _MAX_GRAPH_INPUTS = 131072
+# A100 TP8 graph measurements for BF16 token rows of width 5120.
+# 140 KiB is the first message size where pull beat push in both sweeps.
+_A100_TP8_GRAPH_TWO_SHOT_MIN_BYTES = 140 * 1024
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -372,9 +375,23 @@ class CustomAllReduceV2:
             use_graph = self._can_use_graph() and not algo.is_push()
             use_multicast = False
         else:
-            config = self._pick_config(nbytes, self._can_use_graph())
+            can_use_graph = self._can_use_graph()
+            config = self._pick_config(nbytes, can_use_graph)
             assert config is not None, f"No config for {nbytes = }"
             algo, use_graph, use_multicast = config
+            if (
+                algo is AllReduceAlgo.ONE_SHOT_PUSH
+                and can_use_graph
+                and self.pull_enabled
+                and _A100_TP8_GRAPH_TWO_SHOT_MIN_BYTES <= nbytes
+                and nbytes <= self.max_pull_size
+                and self.world_size == 8
+                and input.dtype == torch.bfloat16
+                and input.ndim == 2
+                and input.shape[1] == 5120
+                and torch.cuda.get_device_capability(input.device) == (8, 0)
+            ):
+                algo, use_graph = AllReduceAlgo.TWO_SHOT_PULL, True
         graph_params = self._allocate_graph_row(input, nbytes) if use_graph else None
         return custom_all_reduce(
             self.obj,
