@@ -703,7 +703,107 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         """Init the metadata for a forward pass."""
         self.mha_chunk_kv_cache.update_wrapper(forward_batch, disable_flashinfer_ragged)
 
+    @staticmethod
+    def _pad_dp_rows(val, n: int, orig_rows: int):
+        if isinstance(val, tuple):
+            return tuple(
+                FlashInferMLAAttnBackend._pad_dp_rows(v, n, orig_rows) for v in val
+            )
+        if isinstance(val, torch.Tensor) and val.ndim >= 1 and val.shape[0] == n:
+            out = val.new_zeros((orig_rows, *val.shape[1:]))
+            out[:n] = val
+            return out
+        return val
+
     def forward_extend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        q_rope: Optional[torch.Tensor] = None,
+        k_rope: Optional[torch.Tensor] = None,
+    ):
+        use_ragged = getattr(self.forward_metadata, "use_ragged", False)
+        has_mha_prefix = (
+            forward_batch.attn_attend_prefix_cache is not None
+            and any(forward_batch.extend_prefix_lens_cpu)
+        )
+        if has_mha_prefix:
+            chunk_runner = self.mha_chunk_kv_cache
+            if forward_batch.attn_attend_prefix_cache:
+                wrapper = chunk_runner.chunk_ragged_wrappers[
+                    forward_batch.prefix_chunk_idx
+                ]
+            else:
+                wrapper = chunk_runner.ragged_wrapper
+            n = getattr(wrapper, "_qo_indptr_last", None)
+            if n is None:
+                n = int(self.qo_indptr[len(forward_batch.seq_lens)].item())
+        elif use_ragged:
+            n = getattr(self.prefill_wrapper_ragged, "_qo_indptr_last", None)
+        else:
+            n = getattr(forward_batch, "extend_num_tokens", None)
+
+        if n is None:
+            n = getattr(forward_batch, "extend_num_tokens", None)
+
+        if n is not None and q is not None and q.shape[0] > n and not save_kv_cache:
+            orig_rows = q.shape[0]
+            q_in = q[:n]
+            q_rope_in = (
+                q_rope[:n]
+                if (q_rope is not None and q_rope.shape[0] == orig_rows)
+                else q_rope
+            )
+            slice_kv = use_ragged or (
+                has_mha_prefix
+                and not forward_batch.attn_attend_prefix_cache
+                and not forward_batch.mha_one_shot
+            )
+            if slice_kv:
+                k_in = (
+                    k[:n]
+                    if (k is not None and k.shape[0] == orig_rows)
+                    else k
+                )
+                v_in = (
+                    v[:n]
+                    if (v is not None and v.shape[0] == orig_rows)
+                    else v
+                )
+                k_rope_in = (
+                    k_rope[:n]
+                    if (k_rope is not None and k_rope.shape[0] == orig_rows)
+                    else k_rope
+                )
+            else:
+                k_in, v_in, k_rope_in = k, v, k_rope
+            o = self._forward_extend_impl(
+                q_in,
+                k_in,
+                v_in,
+                layer,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                q_rope=q_rope_in,
+                k_rope=k_rope_in,
+            )
+            return self._pad_dp_rows(o, n, orig_rows)
+        return self._forward_extend_impl(
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache=save_kv_cache,
+            q_rope=q_rope,
+            k_rope=k_rope,
+        )
+
+    def _forward_extend_impl(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
