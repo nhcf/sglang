@@ -92,6 +92,7 @@ def get_model_config(
         intermediate_size = config.moe_intermediate_size
     elif architecture in [
         "DeepseekV2ForCausalLM",
+        "Zero21ModelForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
         "DeepseekV4ForCausalLM",

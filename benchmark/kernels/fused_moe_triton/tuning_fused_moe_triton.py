@@ -378,7 +378,7 @@ class BenchmarkWorker:
 
 def main(args: argparse.Namespace):
     server_args = ServerArgs(
-        model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
+        model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size, trust_remote_code=True
     )
 
     model_config = get_model_config(
