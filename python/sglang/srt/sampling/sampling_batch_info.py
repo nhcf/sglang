@@ -188,12 +188,12 @@ class SamplingBatchInfo:
         penalizer_orchestrator = penaltylib.BatchedPenalizerOrchestrator(
             vocab_size=vocab_size,
             batch=batch,
-            penalizers={
+            penalizers=(
                 penaltylib.BatchedFrequencyPenalizer,
                 penaltylib.BatchedMinNewTokensPenalizer,
                 penaltylib.BatchedPresencePenalizer,
                 penaltylib.BatchedRepetitionPenalizer,
-            },
+            ),
         )
 
         ret = cls(
