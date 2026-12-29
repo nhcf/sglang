@@ -128,9 +128,24 @@ def _cuda_host_register(
     cudart = torch.cuda.cudart()
     base = buffer.data_ptr()
     total = buffer.numel() * buffer.element_size()
-    chunk_limit_bytes = (
-        max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3
-    )
+    # Local MiB override; an unset value preserves the engine's GiB setting.
+    chunk_mb = os.environ.get("NHINFER_HICACHE_HOST_REGISTER_CHUNK_MB")
+    if chunk_mb is None:
+        chunk_limit_bytes = (
+            max(envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB.get(), 1) * 1024**3
+        )
+    else:
+        try:
+            chunk_limit_mb = int(chunk_mb)
+        except ValueError as exc:
+            raise ValueError(
+                "NHINFER_HICACHE_HOST_REGISTER_CHUNK_MB must be a positive integer"
+            ) from exc
+        if chunk_limit_mb <= 0:
+            raise ValueError(
+                "NHINFER_HICACHE_HOST_REGISTER_CHUNK_MB must be a positive integer"
+            )
+        chunk_limit_bytes = chunk_limit_mb * 1024**2
     # Preserve the legacy single-call behavior unless the caller provides a
     # copy granularity. Splitting an unknown page-first layout at an arbitrary
     # byte offset can make one cudaMemcpyBatchAsync span two registrations.
@@ -156,10 +171,10 @@ def _cuda_host_register(
         while offset < total:
             size = min(chunk_bytes, total - offset)
             ptr = base + offset
-            rc = int(cudart.cudaHostRegister(ptr, size, 0))
-            if rc != 0:
+            rc = cudart.cudaHostRegister(ptr, size, 0)
+            if int(rc) != 0:
                 raise RuntimeError(
-                    f"cudaHostRegister failed (rc={rc}, "
+                    f"cudaHostRegister failed (rc={int(rc)}, "
                     f"{cudart.cudaGetErrorString(rc)}) at offset={offset} size={size} "
                     f"(total={total}, chunk_limit={chunk_bytes}); host buffer is not "
                     f"pinned and device transfers may silently return stale data."
@@ -185,8 +200,8 @@ def _cuda_host_unregister_ranges(
 ) -> list[tuple[int, int]]:
     failed_ranges = []
     for ptr, size in reversed(registered_ranges):
-        rc = int(cudart.cudaHostUnregister(ptr))
-        if rc != 0:
+        rc = cudart.cudaHostUnregister(ptr)
+        if int(rc) != 0:
             failed_ranges.append((ptr, size))
             logger.warning(
                 "cudaHostUnregister failed during %s (rc=%d, %s) "
