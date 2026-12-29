@@ -573,6 +573,12 @@ class DefaultModelLoader(BaseModelLoader):
             hf_weights_files = list(resolved_source.weight_files)
             use_safetensors = resolved_source.use_safetensors
 
+        # Record the actual resolved shards, including secondary/MTP weights.
+        if os.environ.get("NHINFER_RECLAIM_WEIGHTS_BEFORE_HOST_POOL") == "1":
+            paths = getattr(self, "_nhinfer_loaded_weight_files", set())
+            paths.update(os.path.realpath(path) for path in hf_weights_files)
+            self._nhinfer_loaded_weight_files = paths
+
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False

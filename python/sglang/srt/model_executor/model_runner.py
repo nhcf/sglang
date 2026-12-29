@@ -1257,6 +1257,66 @@ class ModelRunner:
                 is_ep_joiner=self.server_args.is_ep_joiner,
             )
 
+        self._nhinfer_reclaim_weight_pages()
+
+    def _nhinfer_reclaim_weight_pages(self) -> None:
+        """Reclaim checkpoint file pages after all TP ranks finish loading.
+
+        Opt-in local adaptation of upstream per-shard DONTNEED handling.
+        Only the recorded checkpoint files are advised; model tensors stay intact.
+        """
+        import gc
+        import os
+        from pathlib import Path
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        if os.environ.get("NHINFER_RECLAIM_WEIGHTS_BEFORE_HOST_POOL") != "1":
+            return
+        if self.startup_weight_load is not None:
+            raise RuntimeError("Weight-page reclaim does not support overlapped loading")
+        torch.cuda.synchronize()
+        gc.collect()
+        group = get_tp_group().cpu_group
+        paths = sorted(getattr(self.loader, "_nhinfer_loaded_weight_files", ()))
+        gathered = [None] * dist.get_world_size(group)
+        # This collective also waits for every rank's final copies and GC.
+        dist.all_gather_object(gathered, paths, group=group)
+        status = [None]
+        if dist.get_rank(group) == 0:
+            def snapshot():
+                result = {}
+                for name in ("memory.usage_in_bytes", "memory.stat"):
+                    path = Path("/sys/fs/cgroup/memory") / name
+                    if path.exists():
+                        result[name] = path.read_text().strip()
+                return result
+            try:
+                files = sorted({path for items in gathered for path in items})
+                if not files:
+                    raise RuntimeError("No resolved checkpoint files were recorded")
+                before = snapshot()
+                total = 0
+                for path in files:
+                    fd = os.open(path, os.O_RDONLY)
+                    try:
+                        total += os.fstat(fd).st_size
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                logger.info(
+                    "[weight-page-reclaim] files=%d bytes=%d before=%s after=%s",
+                    len(files), total, before, snapshot(),
+                )
+                status[0] = "ok"
+            except Exception as exc:
+                status[0] = repr(exc)
+        dist.broadcast_object_list(
+            status, src=dist.get_global_rank(group, 0), group=group
+        )
+        if status[0] != "ok":
+            raise RuntimeError("Weight-page reclaim failed: " + str(status[0]))
+        logger.info("[weight-page-reclaim] complete; Host pool may initialize")
+
     def start_startup_weight_load(self) -> None:
         assert self.startup_weight_load is not None
         self.startup_weight_load.start_prefetch()
