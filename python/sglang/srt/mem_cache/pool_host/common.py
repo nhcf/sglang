@@ -121,6 +121,51 @@ def get_allocator_type() -> str:
     return backend or "default"
 
 
+def _nhinfer_clear_registration_error(cudart, expected: int) -> None:
+    """Consume only the error from the immediately preceding registration."""
+    get_error = getattr(cudart, "cudaGetLastError", None)
+    if get_error is None:
+        # Resolve through the already-loaded torch extension's dependency scope.
+        # Multiple CUDA runtimes may coexist (torch wheel and toolkit/plugins).
+        # Do not choose by path order or clear every runtime's error slot.
+        import ctypes
+
+        runtime = ctypes.CDLL(
+            torch._C.__file__, mode=os.RTLD_NOLOAD | os.RTLD_LOCAL
+        )
+
+        class DlInfo(ctypes.Structure):
+            _fields_ = [
+                ("filename", ctypes.c_char_p),
+                ("base", ctypes.c_void_p),
+                ("symbol", ctypes.c_char_p),
+                ("address", ctypes.c_void_p),
+            ]
+
+        dladdr = ctypes.CDLL(None).dladdr
+        dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(DlInfo)]
+        dladdr.restype = ctypes.c_int
+        owners = []
+        for name in ("cudaHostRegister", "cudaHostUnregister", "cudaGetLastError"):
+            symbol = getattr(runtime, name)
+            info = DlInfo()
+            if not dladdr(ctypes.cast(symbol, ctypes.c_void_p), ctypes.byref(info)):
+                raise RuntimeError(f"Cannot resolve torch CUDA symbol owner: {name}")
+            if not info.base or not info.filename or b"libcudart.so" not in info.filename:
+                raise RuntimeError(f"Unexpected torch CUDA symbol owner: {name}")
+            owners.append(info.base)
+        if len(set(owners)) != 1:
+            raise RuntimeError("Torch Host registration and error cleanup use different runtimes")
+        get_error = runtime.cudaGetLastError
+        get_error.argtypes = []
+        get_error.restype = ctypes.c_int
+    pending = int(get_error())
+    if pending not in (0, expected):
+        raise RuntimeError(f"Unexpected pending CUDA error during Host registration: {pending}")
+    if int(get_error()) != 0:
+        raise RuntimeError("CUDA error persists after Host registration error cleanup")
+
+
 def _cuda_host_register(
     buffer: torch.Tensor, registration_granularity_bytes: int | None = None
 ) -> None:
@@ -169,16 +214,41 @@ def _cuda_host_register(
     try:
         offset = 0
         while offset < total:
+            if len(registered_ranges) >= 32768:
+                raise RuntimeError("Host registration exceeds 32768 ranges per buffer")
             size = min(chunk_bytes, total - offset)
             ptr = base + offset
-            rc = cudart.cudaHostRegister(ptr, size, 0)
-            if int(rc) != 0:
-                raise RuntimeError(
-                    f"cudaHostRegister failed (rc={int(rc)}, "
-                    f"{cudart.cudaGetErrorString(rc)}) at offset={offset} size={size} "
-                    f"(total={total}, chunk_limit={chunk_bytes}); host buffer is not "
-                    f"pinned and device transfers may silently return stale data."
+            # Adapt PR #39744: shrink in complete copy units, retain the
+            # smaller size, and fail closed on unknown layouts or CUDA errors.
+            original_size = size
+            granularity = registration_granularity_bytes
+            floor = (
+                max(1, (4 * 1024**2 + granularity - 1) // granularity) * granularity
+                if granularity is not None else size
+            )
+            while True:
+                rc = cudart.cudaHostRegister(ptr, size, 0)
+                if int(rc) == 0:
+                    break
+                # rc=1 is the observed Linux GUP allocation failure. Other
+                # errors may indicate a programming/device fault; do not retry.
+                if int(rc) == 1:
+                    _nhinfer_clear_registration_error(cudart, int(rc))
+                if int(rc) != 1 or granularity is None or size <= floor:
+                    raise RuntimeError(
+                        f"cudaHostRegister failed (rc={int(rc)}, "
+                        f"{cudart.cudaGetErrorString(rc)}) at offset={offset} size={size} "
+                        f"(total={total}, floor={floor}); Host buffer is not fully pinned"
+                    )
+                smaller = max(floor, (size // granularity // 2) * granularity)
+                logger.warning(
+                    "cudaHostRegister degraded: %d -> %d bytes at offset=%d "
+                    "(total=%d, granularity=%d)",
+                    size, smaller, offset, total, granularity,
                 )
+                size = smaller
+            if size < original_size:
+                chunk_bytes = size
             registered_ranges.append((ptr, size))
             offset += size
 
